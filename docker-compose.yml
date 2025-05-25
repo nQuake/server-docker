@@ -22,7 +22,6 @@ services:
       - logs:/nquake/logs
       - media:/nquake/media
       - demos:/nquake/ktx/demos
-    restart: always
     healthcheck:
       test: ["CMD", "/healthcheck.sh"]
       interval: 1m
