@@ -1,0 +1,23 @@
+diff --git a/cmd/qtv/main.go b/cmd/qtv/main.go
+index 969830f..1d01fa5 100644
+--- a/cmd/qtv/main.go
++++ b/cmd/qtv/main.go
+@@ -5,6 +5,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"flag"
++	"io"
+ 	"math/rand"
+ 	"os"
+ 	"strings"
+@@ -41,7 +42,9 @@ func startConsoleReader() chan string {
+ 			str, err := in.ReadString('\n')
+ 			console <- str
+ 			if err != nil {
+-				log.Err(multierror.Prefix(err, "console read:")).Msg("")
++				if !errors.Is(err, io.EOF) {
++					log.Err(multierror.Prefix(err, "console read:")).Msg("")
++				}
+ 				return
+ 			}
+ 		}

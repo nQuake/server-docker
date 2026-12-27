@@ -1,0 +1,2 @@
+# Preserve diff context markers and indentation inside patch files.
+patches/*.patch -whitespace
