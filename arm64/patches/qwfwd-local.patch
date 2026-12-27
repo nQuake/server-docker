@@ -1,0 +1,36 @@
+diff --git a/src/net_tcp.c b/src/net_tcp.c
+index ab93e4b..892e551 100644
+--- a/src/net_tcp.c
++++ b/src/net_tcp.c
+@@ -137,6 +137,8 @@ failed:
+ 
+ static void NET_TCP_UpdateListeners(double now)
+ {
++	// This Compose profile only publishes UDP.
++	return;
+ 	const net_socket_t udp_sockets[] = {net_socket, net_socket6};
+ 
+ 	for (size_t i = 0; i < NET_TCP_LISTENERS; i++)
+diff --git a/src/svc.c b/src/svc.c
+index 26aff11..0ed4339 100644
+--- a/src/svc.c
++++ b/src/svc.c
+@@ -594,6 +594,18 @@ static void SVC_DirectConnect (void)
+ 		return;
+ 	}
+ 
++	// Only accept the advertised game endpoint and route it over the private bridge.
++	const char *bind_ip = getenv("QW_BIND");
++	const char *bind_port = getenv("QW_PORT");
++	const char *game_ip = getenv("QW_GAME_IP");
++	net_addr_t advertised;
++	if (proto != pr_qw || !bind_ip || !bind_port || !game_ip ||
++	    !NET_ParseNumericAddress(bind_ip, &advertised) ||
++	    !NET_CompareBaseAddress(&target, &advertised) || port != atoi(bind_port) ||
++	    !NET_ParseNumericAddress(game_ip, &target))
++		return;
++	port = 27500;
++
+ 	// put some identifier in userinfo so server/proxy can detect that client use qwfwd.
+ 	Info_SetValueForStarKey(userinfo, "*qwfwd", QWFWD_VERSION_SHORT, sizeof(request.userinfo));
+ 

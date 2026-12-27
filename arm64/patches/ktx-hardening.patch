@@ -1,0 +1,841 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 91b286a..bdea211 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -189,7 +189,7 @@ if (CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+ 	# 4210 - using extern keyword in functions
+ 	# 4456 - shadowing locals, broadly used
+ 	# 4459 - shadowing globals, broadly used
+-	target_compile_options(${PROJECT_NAME} PRIVATE /W4 /wd4100 /wd4210 /wd4456 /wd4459)
++	target_compile_options(${PROJECT_NAME} PRIVATE /W4 /std:c17 /wd4100 /wd4210 /wd4456 /wd4459)
+ else()
+ 	target_compile_options(${PROJECT_NAME} PRIVATE -Wall -std=gnu17)
+ 
+diff --git a/include/bg_lib.h b/include/bg_lib.h
+index da1d039..ff7df2e 100644
+--- a/include/bg_lib.h
++++ b/include/bg_lib.h
+@@ -8,6 +8,7 @@
+ // This file is NOT included on native builds
+ 
+ typedef int intptr_t;
++typedef int ptrdiff_t;
+ typedef int size_t;
+ 
+ typedef char *va_list;
+diff --git a/include/g_local.h b/include/g_local.h
+index 87d698b..91cafb7 100644
+--- a/include/g_local.h
++++ b/include/g_local.h
+@@ -148,7 +148,7 @@ extern int timelimit, fraglimit, teamplay, deathmatch, framecount, coop, skill;
+ extern int sv_extensions;
+ //extern float	rj;
+ 
+-#define	EDICT_TO_PROG(e) ((byte *)(e) - (byte *)g_edicts)
++#define	EDICT_TO_PROG(e) ((int)((byte *)(e) - (byte *)g_edicts))
+ #define PROG_TO_EDICT(e) ((gedict_t *)((byte *)g_edicts + (e)))
+ 
+ void G_Printf(const char *fmt, ...) PRINTF_FUNC(1);
+@@ -462,9 +462,9 @@ void visible_to(gedict_t *viewer, gedict_t *first, int len, byte *visible);
+ 
+ qbool socd_movement_assisted(gedict_t *p);
+ 
+-// Work around for the fact that QVM dos not support ".*s" in printf() family functions.
+-// It retuns dots array filled with dots, amount of dots depends of how long cmd name and longest cmd name.
+-char* make_dots(char *dots, size_t dots_len, int cmd_max_len, char *cmd);
++int CenterPrintOffset(gedict_t *ed, char *key);
++void AppendPadding(char *buf, int size, char ch, int amount);
++char* make_dots(char *dots, size_t dots_len, size_t cmd_max_len, const char *cmd);
+ 
+ //
+ //	antilag.c
+@@ -844,7 +844,7 @@ typedef struct rpickupTeams_s
+ 	char name[5];
+ 	char topColor[3];
+ 	char bottomColor[3];
+-	char stuffCmd[30];
++	char stuffCmd[32];
+ } rpickupTeams_t;
+ 
+ typedef struct suggestcolor_s
+diff --git a/src/arena.c b/src/arena.c
+index 67a1de0..cae32ac 100644
+--- a/src/arena.c
++++ b/src/arena.c
+@@ -476,7 +476,8 @@ qbool readytostart(void)
+ 
+ void PrintStats(gedict_t *who)
+ {
+-	int i, owner = EDICT_TO_PROG(who);
++	int lra, owner = EDICT_TO_PROG(who);
++	char stats[128];
+ 	char buf[1024] =
+ 		{ 0 };
+ 	gedict_t *winner = getWinner(), *loser = getLoser(), *motd;
+@@ -494,26 +495,21 @@ void PrintStats(gedict_t *who)
+ 		}
+ 	}
+ 
+-	if ((i = iKey(who, "lra")) > 0)
++	lra = CenterPrintOffset(who, "lra");
++	if (lra > 0)
+ 	{
+-		i = bound(0, i, sizeof(buf) - 1);
+-		memset((void*) buf, (int)'\n', i);
+-		buf[i] = 0;
++		AppendPadding(buf, sizeof(buf), '\n', lra);
+ 	}
+ 
+-	strlcat(buf,
+-			va("%s%.10s %3d:%3d       %.10s %3d:%3d           ", buf, getname(winner),
+-				(int)winner->s.v.armorvalue, (int)winner->s.v.health, getname(loser),
+-				(int)loser->s.v.armorvalue, (int)loser->s.v.health),
+-			sizeof(buf));
++	// QVM snprintf ignores the buffer size. This format needs at most 87 bytes including the NUL.
++	snprintf(stats, sizeof(stats), "%.10s %3d:%3d       %.10s %3d:%3d           ",
++			getname(winner), (int)winner->s.v.armorvalue, (int)winner->s.v.health,
++			getname(loser), (int)loser->s.v.armorvalue, (int)loser->s.v.health);
++	strlcat(buf, stats, sizeof(buf));
+ 
+-	if ((i = iKey(who, "lra")) < 0)
++	if (lra < 0)
+ 	{
+-		int offset = strlen(buf);
+-
+-		i = bound(0, -i, (int)sizeof(buf) - offset - 1);
+-		memset((void*)(buf + offset), (int)'\n', i);
+-		buf[i + offset] = 0;
++		AppendPadding(buf, sizeof(buf), '\n', lra);
+ 	}
+ 
+ 	if (!motd && match_in_progress != 1)
+@@ -706,7 +702,7 @@ void RocketArenaPre(void)
+ void ra_PlayerStats(void)
+ {
+ 	gedict_t *p;
+-	int i, pL = 0;
++	size_t i, pL = 0;
+ 
+ 	if (!isRA())
+ 	{
+diff --git a/src/bot_commands.c b/src/bot_commands.c
+index edb92dc..85c65e8 100644
+--- a/src/bot_commands.c
++++ b/src/bot_commands.c
+@@ -2373,13 +2373,17 @@ static frogbot_cmd_t editor_commands[] =
+ static void PrintAvailableCommands(frogbot_cmd_t *commands, int num_commands)
+ {
+ 	int i;
+-	int max_length = 0;
++	size_t max_length = 0;
+ 	char dots[64];
+ 
+ 	G_sprint(self, PRINT_HIGH, "Available commands:\n");
+ 	for (i = 0; i < num_commands; ++i)
+ 	{
+-		max_length = max(max_length, strlen(commands[i].name));
++		size_t len = strlen(commands[i].name);
++		if (len > max_length)
++		{
++			max_length = len;
++		}
+ 	}
+ 
+ 	for (i = 0; i < num_commands; ++i)
+diff --git a/src/client.c b/src/client.c
+index ec6632e..66455fe 100644
+--- a/src/client.c
++++ b/src/client.c
+@@ -3522,9 +3522,9 @@ void BackFromLag(void)
+ 
+ void wp_wrap_cat(char *s, char *buf, int size)
+ {
+-	const int max_line = 40; // 320 / 8 = 40
++	const size_t max_line = 40; // 320 / 8 = 40
+ 	char *n_pos = strrchr(buf, '\n');
+-	int s_len = strlen(s), b_len = strlen(n_pos ? n_pos : buf);
++	size_t s_len = strlen(s), b_len = strlen(n_pos ? n_pos : buf);
+ 
+ 	strlcat(buf, (s_len + b_len > max_line) ? "\n" : " ", size);
+ 	strlcat(buf, s, size);
+@@ -3536,7 +3536,8 @@ void Print_Wp_Stats(void)
+ 		{ 0 };
+ 
+ 	qbool ktpl = (iKey(self, "ktpl") ? true : false);
+-	int i, lw = iKey(self, "lw") + (ktpl ? 12 : 0), lw_x = iKey(self, "lw_x");
++	int lw = CenterPrintOffset(self, "lw") + (ktpl ? 12 : 0);
++	int lw_x = CenterPrintOffset(self, "lw_x");
+ 	int _wps = S_ALL & iKey(self, "wps");
+ 	int wps = (_wps ? _wps : S_DEF); // if wps is not set - show S_DEF weapons
+ 
+@@ -3567,18 +3568,16 @@ void Print_Wp_Stats(void)
+ 			wps & S_LGLastFrag ?
+ 					max(0.001, 100.0 * e->ps.wpn[wpLG].lastfragdisplayhits / max(1, e->ps.wpn[wpLG].lastfragdisplayattacks)) : 0;
+ 
+-
+-	if ((i = lw) > 0)
++	if (lw > 0)
+ 	{
+-		i = bound(0, i, sizeof(buf) - 1);
+-		memset((void*) buf, (int)'\n', i);
+-		buf[i] = 0;
++		AppendPadding(buf, sizeof(buf), '\n', lw);
+ 	}
+ 
+ 	if ((e == world) || (e->ct != ctPlayer))
+ 	{
+ 		// spec tracking no one
+-		G_centerprint(self, "%s%s", buf, redtext("Tracking no one (+wp_stats)"));
++		strlcat(buf, redtext("Tracking no one (+wp_stats)"), sizeof(buf));
++		G_centerprint(self, "%s", buf);
+ 
+ 		self->need_clearCP = 1;
+ 		self->wp_stats_time = g_globalvars.time + WP_STATS_UPDATE;
+@@ -3591,12 +3590,9 @@ void Print_Wp_Stats(void)
+ 		return; // sanity
+ 	}
+ 
+-	if ((i = lw_x) > 0)
++	if (lw_x > 0)
+ 	{
+-		int offset = strlen(buf);
+-		i = bound(0, i, (int)sizeof(buf) - offset - 1);
+-		memset((void*)(buf + offset), (int)' ', i);
+-		buf[i + offset] = 0;
++		AppendPadding(buf, sizeof(buf), ' ', lw_x);
+ 	}
+ 
+ 	if (ktpl)
+@@ -3694,22 +3690,14 @@ void Print_Wp_Stats(void)
+ 		}
+ 	}
+ 
+-	if ((i = lw_x) < 0)
++	if (lw_x < 0)
+ 	{
+-		int offset = strlen(buf);
+-
+-		i = bound(0, -i, (int)sizeof(buf) - offset - 1);
+-		memset((void*)(buf + offset), (int)' ', i);
+-		buf[i + offset] = 0;
++		AppendPadding(buf, sizeof(buf), ' ', lw_x);
+ 	}
+ 
+-	if ((i = lw) < 0)
++	if (lw < 0)
+ 	{
+-		int offset = strlen(buf);
+-
+-		i = bound(0, -i, (int)sizeof(buf) - offset - 1);
+-		memset((void*)(buf + offset), (int)'\n', i);
+-		buf[i + offset] = 0;
++		AppendPadding(buf, sizeof(buf), '\n', lw);
+ 	}
+ 
+ 	if (strnull(buf))
+@@ -3730,24 +3718,24 @@ void Print_Scores(void)
+ 	char buf[1024] =
+ 		{ 0 }, *last_va;
+ 
+-	int i, minutes = 0, seconds = 0, ts = 0, es = 0, ls = iKey(self, "ls")
+-			+ (iKey(self, "ktpl") ? 12 : 0);
++	size_t width, length;
++	int minutes = 0, seconds = 0, ts = 0, es = 0;
++	int ls = CenterPrintOffset(self, "ls") + (iKey(self, "ktpl") ? 12 : 0);
+ 
+ 	qbool sc_ok = false;
+ 	gedict_t *p, *ed1, *ed2;
+ 	gedict_t *g = self->ct == ctSpec ? PROG_TO_EDICT(self->s.v.goalentity) : NULL;
+ 	gedict_t *e = self->ct == ctPlayer ? self : (g ? g : world); // stats of whom we want to show
+ 
+-	if ((i = ls) > 0)
++	if (ls > 0)
+ 	{
+-		i = bound(0, i, sizeof(buf) - 1);
+-		memset((void*) buf, (int)'\n', i);
+-		buf[i] = 0;
++		AppendPadding(buf, sizeof(buf), '\n', ls);
+ 	}
+ 
+ 	if ((e == world) || (e->ct != ctPlayer))
+ 	{ // spec tracking no one
+-		G_centerprint(self, "%s%s", buf, redtext("Tracking no one (+scores)"));
++		strlcat(buf, redtext("Tracking no one (+scores)"), sizeof(buf));
++		G_centerprint(self, "%s", buf);
+ 
+ 		self->need_clearCP = 1;
+ 		self->sc_stats_time = g_globalvars.time + SC_STATS_UPDATE;
+@@ -3917,24 +3905,17 @@ void Print_Scores(void)
+ 		}
+ 	}
+ 
+-	// add spaces, so line in most cases is don't move from side to side during frags changes
+-	if ((i = (isCTF() ? sizeof("  [-zzzzz]") - 1 : sizeof("  t:xxxxx  e:yyyyy  [-zzzzz]") - 1)
+-			- strlen(last_va)) > 0)
++	// Keep the score display steady as frag counts change.
++	width = isCTF() ? sizeof("  [-zzzzz]") - 1 : sizeof("  t:xxxxx  e:yyyyy  [-zzzzz]") - 1;
++	length = strlen(last_va);
++	if (length < width)
+ 	{
+-		int offset = strlen(buf);
+-
+-		i = bound(0, i, (int)sizeof(buf) - offset - 1);
+-		memset((void*)(buf + offset), (int)' ', i);
+-		buf[i + offset] = 0;
++		AppendPadding(buf, sizeof(buf), ' ', (int)(width - length));
+ 	}
+ 
+-	if ((i = ls) < 0)
++	if (ls < 0)
+ 	{
+-		int offset = strlen(buf);
+-
+-		i = bound(0, -i, (int)sizeof(buf) - offset - 1);
+-		memset((void*)(buf + offset), (int)'\n', i);
+-		buf[i + offset] = 0;
++		AppendPadding(buf, sizeof(buf), '\n', ls);
+ 	}
+ 
+ 	if (strnull(buf))
+diff --git a/src/commands.c b/src/commands.c
+index bfd0acb..bb73597 100644
+--- a/src/commands.c
++++ b/src/commands.c
+@@ -21,7 +21,7 @@
+ #include "g_local.h"
+ #include "stats.h"
+ 
+-int max_cmd_len = 0;
++static size_t max_cmd_len;
+ 
+ qbool is_rules_change_allowed(void);
+ void SendMessage(char *name);
+@@ -1430,14 +1430,17 @@ void Init_cmds(void)
+ 
+ 	for (; i < cmds_cnt; i++)
+ 	{
++		size_t len;
++
+ 		if (strnull(cmds[i].name) || !(cmds[i].f))
+ 		{
+ 			G_Error("Init_cmds: null");
+ 		}
+ 
+-		if ((int)strlen(cmds[i].name) > max_cmd_len)
++		len = strlen(cmds[i].name);
++		if (len > max_cmd_len)
+ 		{
+-			max_cmd_len = strlen(cmds[i].name);
++			max_cmd_len = len;
+ 		}
+ 
+ 		if (cmds[i].cf_flags & CF_PLR_ADMIN)
+@@ -3559,7 +3562,7 @@ void PlayerStats(void)
+ {
+ 	gedict_t *p, *p2;
+ 	char *tmp, *stats;
+-	int i, pL = 0, tL = 0;
++	size_t i, pL = 0, tL = 0;
+ 
+ 	if (isRA())
+ 	{
+@@ -4109,14 +4112,15 @@ ok:
+ 		kn = bp->netname;
+ 	}
+ 
+-	ln = iKey(self, "ln");
+-	ln = (iKey(self, "ktpl") ? abs(ln + 2) : ln); // NOTE: ktpro does't allow negative "ln", muhaha
++	ln = CenterPrintOffset(self, "ln");
++	if (iKey(self, "ktpl"))
++	{
++		ln = abs(ln + 2); // KTPro only allows leading newlines.
++	}
+ 
+-	if ((i = ln) > 0)
++	if (ln > 0)
+ 	{
+-		i = bound(0, i, sizeof(buf) - 1);
+-		memset((void*) buf, (int)'\n', i);
+-		buf[i] = 0;
++		AppendPadding(buf, sizeof(buf), '\n', ln);
+ 	}
+ 
+ 	if (match_in_progress != 2)	// simple shownick in prewar
+@@ -4132,13 +4136,9 @@ ok:
+ 				sizeof(buf));
+ 	}
+ 
+-	if ((i = ln) < 0)
++	if (ln < 0)
+ 	{
+-		int offset = strlen(buf);
+-
+-		i = bound(0, -i, (int)sizeof(buf) - offset - 1);
+-		memset((void*)(buf + offset), (int)'\n', i);
+-		buf[i + offset] = 0;
++		AppendPadding(buf, sizeof(buf), '\n', ln);
+ 	}
+ 
+ 	G_centerprint(self, "%s", buf);
+@@ -8178,7 +8178,7 @@ void mv_playback(void)
+ 	gedict_t *pb_ent = self->pb_ent;
+ 	float scale;
+ 	int s, i;
+-	plrfrm_t *ftmp, *fp;
++	plrfrm_t *fp;
+ 
+ 	if (!mv_is_playback())
+ 	{
+@@ -8197,20 +8197,15 @@ void mv_playback(void)
+ 	self->pb_time += (g_globalvars.time - self->pb_old_time) * scale;
+ 	self->pb_old_time = g_globalvars.time;
+ 
+-	fp = ftmp = &(self->plrfrms[self->pb_frame]);
+-
+-	for (i = self->pb_frame + 1; i < self->rec_count; i++)
++	for (i = self->pb_frame; i + 1 < self->rec_count; i++)
+ 	{
+-		ftmp = &(self->plrfrms[i]);
+-		if (ftmp->time > self->pb_time)
++		if (self->plrfrms[i + 1].time > self->pb_time)
+ 		{
+ 			break;
+ 		}
+-
+-		fp = ftmp;
+ 	}
+ 
+-	i = fp - self->plrfrms;
++	fp = &self->plrfrms[i];
+ 
+ 	if ((i == self->pb_frame) || (fp->time > self->pb_time))
+ 	{
+diff --git a/src/g_cmd.c b/src/g_cmd.c
+index 7c16986..8e7f758 100644
+--- a/src/g_cmd.c
++++ b/src/g_cmd.c
+@@ -287,6 +287,7 @@ static qbool isSupport_ColoredText(gedict_t *p)
+ qbool ClientSay(qbool isTeamSay)
+ {
+ 	int j, l, mmode, flags;
++	size_t length;
+ 	char text[1024] =
+ 		{ 0 }, textuncolored[1024] =
+ 		{ 0 }, text2[1024] =
+@@ -306,9 +307,9 @@ qbool ClientSay(qbool isTeamSay)
+ 	}
+ 
+ 	trap_CmdArgs(str = text, sizeof(text));
+-	if ((str[0] == '"') && (j = strlen(str)) > 2)
++	if ((str[0] == '"') && (length = strlen(str)) > 2)
+ 	{
+-		str[j - 1] = 0;
++		str[length - 1] = 0;
+ 		str++;
+ 		trap_CmdArgv(0, arg_2, sizeof(arg_2));
+ 		strlcat(text2, arg_2, sizeof(text2));
+diff --git a/src/g_main.c b/src/g_main.c
+index b7bd6b5..1370c06 100644
+--- a/src/g_main.c
++++ b/src/g_main.c
+@@ -38,6 +38,11 @@
+  */
+ void initialise_spawned_ent(gedict_t *ent);
+ 
++#ifndef Q3_VM
++_Static_assert(MAX_EDICTS - 1 <= INT_MAX / sizeof(gedict_t),
++			   "EDICT_TO_PROG offset must fit in an int");
++#endif
++
+ gedict_t g_edicts[MAX_EDICTS];	//768
+ gedict_t *world = g_edicts;
+ gedict_t *self, *other;
+diff --git a/src/g_spawn.c b/src/g_spawn.c
+index f8b5099..31a592f 100644
+--- a/src/g_spawn.c
++++ b/src/g_spawn.c
+@@ -30,7 +30,7 @@
+ 
+ int numSpawnVars;
+ char *spawnVars[MAX_SPAWN_VARS][2];	// key / value pairs
+-int numSpawnVarChars;
++size_t numSpawnVarChars;
+ char spawnVarChars[MAX_SPAWN_VARS_CHARS];
+ 
+ qbool G_SpawnString(const char *key, const char *defaultString, char **out)
+@@ -571,11 +571,9 @@ qbool G_CallSpawn(gedict_t *ent)
+ char* G_NewString(const char *string)
+ {
+ 	char *newb, *new_p;
+-	int i, l;
++	size_t i, l = strlen(string) + 1;
+ 
+-	l = strlen(string) + 1;
+-
+-	newb = G_Alloc(l);
++	newb = G_Alloc((int)l);
+ 
+ 	new_p = newb;
+ 
+@@ -736,11 +734,10 @@ void G_SpawnGEntityFromSpawnVars(void)
+  */
+ char* G_AddSpawnVarToken(const char *string)
+ {
+-	int l;
++	size_t l = strlen(string);
+ 	char *dest;
+ 
+-	l = strlen(string);
+-	if ((numSpawnVarChars + l + 1) > MAX_SPAWN_VARS_CHARS)
++	if (l >= sizeof(spawnVarChars) - numSpawnVarChars)
+ 	{
+ 		G_Error("G_AddSpawnVarToken: MAX_SPAWN_CHARS");
+ 	}
+diff --git a/src/g_syscalls_extra.c b/src/g_syscalls_extra.c
+index 306b8a5..19cdc7c 100644
+--- a/src/g_syscalls_extra.c
++++ b/src/g_syscalls_extra.c
+@@ -7,10 +7,10 @@ typedef union fi_s
+ 	int _int;
+ } fi_t;
+ 
+-static unsigned int field_ref_alpha = 0;
+-static unsigned int field_ref_colormod = 0;
+-static unsigned int field_ref_sendentity = 0;
+-static unsigned int field_ref_pvsflags = 0;
++static intptr_t field_ref_alpha = 0;
++static intptr_t field_ref_colormod = 0;
++static intptr_t field_ref_sendentity = 0;
++static intptr_t field_ref_pvsflags = 0;
+ 
+ void ExtFieldSetAlpha(gedict_t *ed, float alpha)
+ {
+diff --git a/src/g_utils.c b/src/g_utils.c
+index b845491..6ac128d 100644
+--- a/src/g_utils.c
++++ b/src/g_utils.c
+@@ -32,16 +32,14 @@ void BotsSoundMadeEvent(gedict_t *entity);
+ 
+ int NUM_FOR_EDICT(gedict_t *e)
+ {
+-	int b;
++	ptrdiff_t index = e - g_edicts;
+ 
+-	b = e - g_edicts;
+-
+-	if ((b < 0) || (b >= MAX_EDICTS))
++	if ((index < 0) || (index >= MAX_EDICTS))
+ 	{
+ 		DebugTrap("NUM_FOR_EDICT: bad pointer");
+ 	}
+ 
+-	return b;
++	return (int)index;
+ }
+ 
+ void g_random_seed(int seed) {
+@@ -2835,14 +2833,93 @@ void visible_to(gedict_t *viewer, gedict_t *first, int len, byte *visible)
+ 	trap_VisibleTo(NUM_FOR_EDICT(viewer), NUM_FOR_EDICT(first), len, visible);
+ }
+ 
+-// Work around for the fact that QVM dos not support ".*s" in printf() family functions.
+-// It retuns dots array filled with dots, amount of dots depends of how long cmd name and longest cmd name.
+-char* make_dots(char *dots, size_t dots_len, int cmd_max_len, char *cmd)
++// Limit userinfo offsets while reading the digits, before atoi could overflow.
++int CenterPrintOffset(gedict_t *ed, char *key)
+ {
+-	int len = cmd_max_len - strlen(cmd);
+-	len = bound(0, len, dots_len - 1);
+-	memset((void*) dots, (int)'.', len);
+-	dots[len] = 0;
++	const int limit = 1000;
++	char value[128];
++	const char *s = infokey(ed, key, value, sizeof(value));
++	int offset = 0;
++	qbool negative;
++
++	while (*s && (unsigned char)*s <= ' ')
++	{
++		s++;
++	}
++
++	negative = (*s == '-');
++	if (negative || *s == '+')
++	{
++		s++;
++	}
++
++	while (*s >= '0' && *s <= '9')
++	{
++		offset = offset * 10 + (*s++ - '0');
++		if (offset >= limit)
++		{
++			return negative ? -limit : limit;
++		}
++	}
++
++	return negative ? -offset : offset;
++}
++
++// Callers use the sign to choose leading or trailing padding.
++void AppendPadding(char *buf, int size, char ch, int amount)
++{
++	size_t offset;
++	int room;
++
++	if (size <= 0 || !amount)
++	{
++		return;
++	}
++
++	offset = strlen(buf);
++	if (offset >= (size_t)size)
++	{
++		return;
++	}
++
++	// Clamp before negating so INT_MIN is safe.
++	room = size - (int)offset - 1;
++	if (amount < -room || amount > room)
++	{
++		amount = room;
++	}
++	else if (amount < 0)
++	{
++		amount = -amount;
++	}
++
++	memset(buf + offset, ch, amount);
++	buf[offset + amount] = 0;
++}
++
++// QVM printf does not support dynamic string precision.
++char* make_dots(char *dots, size_t dots_len, size_t cmd_max_len, const char *cmd)
++{
++	size_t len = strlen(cmd);
++	size_t count = 0;
++
++	if (!dots_len)
++	{
++		return dots;
++	}
++
++	if (len < cmd_max_len)
++	{
++		count = cmd_max_len - len;
++		if (count >= dots_len)
++		{
++			count = dots_len - 1;
++		}
++	}
++
++	memset(dots, '.', count);
++	dots[count] = 0;
++
+ 	return dots;
+ }
+ 
+diff --git a/src/maps.c b/src/maps.c
+index a5c21a1..754078d 100644
+--- a/src/maps.c
++++ b/src/maps.c
+@@ -58,7 +58,7 @@ static char ml_buf[MAX_MAPS * 32] =
+ // NOTE: we did not check is this map alredy in list or not...
+ static void Map_AddMapToList(char *name)
+ {
+-	int l;
++	size_t l;
+ 
+ 	if (strnull(name))
+ 	{
+@@ -71,7 +71,7 @@ static void Map_AddMapToList(char *name)
+ 	}
+ 
+ 	l = strlen(name) + 1;  // + nul
+-	mapslist[maps_cnt] = G_Alloc(l);		// alloc mem
++	mapslist[maps_cnt] = G_Alloc((int)l);		// alloc mem
+ 	strlcpy(mapslist[maps_cnt], name, l);	// copy
+ 
+ 	maps_cnt++;
+@@ -83,7 +83,8 @@ static void Map_AddMapToList(char *name)
+ void GetCustomEntityMapsForDirectory(char *directory)
+ {
+ 	char *s, name[32], *sep;
+-	int i, cnt, l, m;
++	int i, cnt, m;
++	const size_t extension = FTE_sv ? sizeof(".ent") - 1 : 0;
+ 
+ 	ml_buf[0] = 0;
+ 
+@@ -93,31 +94,25 @@ void GetCustomEntityMapsForDirectory(char *directory)
+ 
+ 	for (i = 0, s = ml_buf; i < cnt && s < ml_buf + sizeof(ml_buf); ++i)
+ 	{
+-		l = strlen(s);
++		size_t len = strlen(s);
+ 
+-		if (FTE_sv)
+-		{
+-			l -= 4; // skip extension
+-		}
+-
+-		if (l <= 0)
++		if (len <= extension)
+ 		{
+ 			break;
+ 		}
+ 
+-		l++; // + nul
++		len -= extension;
+ 
+ 		sep = strchr(s, K_ENTITYFILE_SEPARATOR);
+ 		if (sep)
+ 		{
+ 			int baseMapFound = 0, duplicateFound = 0;
+-			int mapNameLength;
++			size_t mapNameLength = (size_t)(sep - s);
+ 
+ 			// copy
+-			strlcpy(name, s, min(sizeof(name), l));
++			strlcpy(name, s, len < sizeof(name) ? len + 1 : sizeof(name));
+ 
+ 			// The server could have mapName#entName.ent in more than one directory, so check here for duplicates
+-			mapNameLength = sep - s;
+ 			if (mapNameLength > 0)
+ 			{
+ 				for (m = 0; m < maps_cnt; ++m)
+@@ -178,7 +173,8 @@ void AddFixedMaps(void)
+ void GetMapList(void)
+ {
+ 	char *s, name[32];
+-	int i, cnt, l;
++	int i, cnt;
++	const size_t extension = FTE_sv ? sizeof(".bsp") - 1 : 0;
+ 
+ 	ml_buf[0] = 0;
+ 
+@@ -201,22 +197,16 @@ void GetMapList(void)
+ 
+ 	for (i = 0, s = ml_buf; i < cnt && s < ml_buf + sizeof(ml_buf); i++)
+ 	{
+-		l = strlen(s);
+-
+-		if (FTE_sv)
+-		{
+-			l -= 4; // skip extension
+-		}
++		size_t len = strlen(s);
+ 
+-		if (l <= 0)
++		if (len <= extension)
+ 		{
+ 			break;
+ 		}
+ 
+-		l++; // + nul
++		len -= extension;
+ 
+-		// because of FTE we can't use 's' as is, we need skip extension with this weird strlcpy()
+-		strlcpy(name, s, min(sizeof(name), l));	// copy
++		strlcpy(name, s, len < sizeof(name) ? len + 1 : sizeof(name));	// copy
+ 		Map_AddMapToList(name);
+ 
+ 		// find next map name
+diff --git a/src/q_shared.c b/src/q_shared.c
+index a7741fe..d4eb7e6 100644
+--- a/src/q_shared.c
++++ b/src/q_shared.c
+@@ -384,13 +384,12 @@ char* Q_strupr(char *s1)
+ // never goes past bounds or leaves without a terminating 0
+ void Q_strcat(char *dest, int size, const char *src)
+ {
+-	int l1;
++	size_t len = strlen(dest);
+ 
+-	l1 = strlen(dest);
+-	if (l1 >= size)
++	if (size <= 0 || len >= (size_t)size)
+ 	{
+ 		G_Error("Q_strcat: already overflowed");
+ 	}
+ 
+-	Q_strncpyz(dest + l1, src, size - l1);
++	Q_strncpyz(dest + len, src, size - (int)len);
+ }
+diff --git a/src/stats_xml.c b/src/stats_xml.c
+index 8ddcfca..0d0bb05 100644
+--- a/src/stats_xml.c
++++ b/src/stats_xml.c
+@@ -142,9 +142,9 @@ char* xml_string(const char *original)
+ {
+ 	static char string[MAX_STRINGS][1024];
+ 	static int index = 0;
+-	int length = strlen(original);
+-	int newlength = 0;
+-	int i = 0;
++	size_t length = strlen(original);
++	size_t newlength = 0;
++	size_t i;
+ 
+ 	index %= MAX_STRINGS;
+ 
+diff --git a/src/teamplay.c b/src/teamplay.c
+index 041fafa..d3712f9 100644
+--- a/src/teamplay.c
++++ b/src/teamplay.c
+@@ -1600,8 +1600,8 @@ void LocationInitialise(void)
+ 				{
+ 					if (!strncmp(stub, locmacros[j].name, strlen(locmacros[j].name)))
+ 					{
+-						int old_length = 10 + strlen(locmacros[j].name);
+-						int new_length = strlen(locmacros[j].value);
++						size_t old_length = 10 + strlen(locmacros[j].name);
++						size_t new_length = strlen(locmacros[j].value);
+ 
+ 						if (new_length < old_length)
+ 						{
+@@ -1686,7 +1686,8 @@ qbool TeamplayMessageByName(gedict_t *client, const char *message)
+ 
+ void TeamplayMessage(void)
+ {
+-	int i, max_len = 0;
++	int i;
++	size_t max_len = 0;
+ 	char dots[64];
+ 
+ 	if (trap_CmdArgc() == 2)
+@@ -1704,7 +1705,11 @@ void TeamplayMessage(void)
+ 	// Print usage
+ 	for (i = 0; i < (sizeof(messages) / sizeof(messages[0])); ++i)
+ 	{
+-		max_len = max(max_len, strlen(messages[i].cmdname));
++		size_t len = strlen(messages[i].cmdname);
++		if (len > max_len)
++		{
++			max_len = len;
++		}
+ 	}
+ 
+ 	max_len += 2;
+diff --git a/src/weapons.c b/src/weapons.c
+index 7edd91e..e9eabd0 100644
+--- a/src/weapons.c
++++ b/src/weapons.c
+@@ -715,7 +715,7 @@ void FireInstaBullet(vec3_t dir, deathType_t deathtype)
+ 
+ 	VectorCopy(self->s.v.origin, tmp);	//tmp = self->s.v.origin + '0 0 16';
+ 	tmp[2] += 16;
+-	CoilgunTrail(tmp, src, self - world, iKey(self, "railcolor"));
++	CoilgunTrail(tmp, src, NUM_FOR_EDICT(self), iKey(self, "railcolor"));
+ }
+ 
+ /*
+@@ -980,7 +980,7 @@ void W_FireShotgun(void)
+ 
+ 		if ((b == bullets) || (b == 1))
+ 		{
+-			CoilgunTrail(o_src, g_globalvars.trace_endpos, self - world, color);
++			CoilgunTrail(o_src, g_globalvars.trace_endpos, NUM_FOR_EDICT(self), color);
+ 		}
+ 	}
+ 

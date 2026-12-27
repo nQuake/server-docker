@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!build.sh
+!start.sh
+!patches/
+!patches/*.patch
+!config/
+!config/*.cfg

@@ -1,0 +1,51 @@
+x-common: &common
+  platform: linux/arm64
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /run/qw:uid=65532,gid=65532,mode=0700,size=64m
+  init: true
+  restart: unless-stopped
+  logging:
+    options: {max-size: "5m", max-file: "2"}
+
+services:
+  mvdsv:
+    <<: *common
+    build: {context: ., target: mvdsv}
+    depends_on: [qtv]
+    ports: ["${QW_BIND:-127.0.0.1}:${QW_PORT:-27500}:27500/udp"]
+    secrets: [reverse]
+    volumes:
+      - type: bind
+        source: ${QW_DATA:?Set QW_DATA}/id1/pak0.pak
+        target: /data/pak0.pak
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${QW_DATA:?Set QW_DATA}/qw/maps/dm4.bsp
+        target: /data/dm4.bsp
+        read_only: true
+        bind: {create_host_path: false}
+  qtv:
+    <<: *common
+    build: {context: ., target: qtv}
+    ports: ["${QW_BIND:-127.0.0.1}:${QTV_PORT:-28000}:28000/tcp"]
+    environment:
+      QW_BIND: ${QW_BIND:-127.0.0.1}
+      QTV_PORT: ${QTV_PORT:-28000}
+    secrets: [reverse]
+  qwfwd:
+    <<: *common
+    profiles: [proxy]
+    environment:
+      QW_BIND: ${QW_BIND:-127.0.0.1}
+      QW_PORT: ${QW_PORT:-27500}
+    build: {context: ., target: qwfwd}
+    depends_on: [mvdsv]
+    ports: ["${QW_BIND:-127.0.0.1}:${QWFWD_PORT:-30000}:30000/udp"]
+
+secrets:
+  reverse:
+    file: ${QW_KEY:?Set QW_KEY}

@@ -1,0 +1,133 @@
+diff --git a/pkg/qtv/qtv.go b/pkg/qtv/qtv.go
+index 9ff342b..28df247 100644
+--- a/pkg/qtv/qtv.go
++++ b/pkg/qtv/qtv.go
+@@ -519,11 +519,14 @@ func (qtv *QTV) ListenAndServe() (err error) {
+ 	// Do not allow modify init only variables anymore.
+ 	qtv.qvs.QtvWasInitializedNotify()
+ 
+-	// Listen UDP.
+-	if err := qtv.udpSv.listen(); err != nil {
+-		return err
++	// TCP spectators and reverse feeds can operate without UDP discovery.
++	udpEnabled := qtv.qvs.Get("udp_enabled").Bool
++	if udpEnabled {
++		if err := qtv.udpSv.listen(); err != nil {
++			return err
++		}
++		defer qtv.udpSv.close()
+ 	}
+-	defer qtv.udpSv.close()
+ 
+ 	// Listen TCP.
+ 	listener, err := net.Listen(qtv.networkTCP(), qtv.listenAddress())
+@@ -550,7 +553,9 @@ func (qtv *QTV) ListenAndServe() (err error) {
+ 
+ 	// Start all our goroutines.
+ 	g := multierror.Group{}
+-	g.Go(func() error { return qtv.udpSv.serve() })
++	if udpEnabled {
++		g.Go(func() error { return qtv.udpSv.serve() })
++	}
+ 	g.Go(func() error { return qtv.demoListUpdater() })
+ 	g.Go(func() error { return qtv.uss.serve() })
+ 	g.Go(func() error { return qtv.dss.serve(downstreamListener, reverseListener) })
+diff --git a/pkg/qtv/udp.go b/pkg/qtv/udp.go
+index 379345a..5cfdd4a 100644
+--- a/pkg/qtv/udp.go
++++ b/pkg/qtv/udp.go
+@@ -65,6 +65,7 @@ func newUdpSv(qtv *QTV) *udpSv {
+ 
+ func (sv *udpSv) regVars(qtv *QTV) {
+ 	qtv.qvs.Reg("masters", qwDefaultMasters)
++	qtv.qvs.RegEx("udp_enabled", "1", qVarFlagInitOnly, nil)
+ }
+ 
+ func (sv *udpSv) listen() (err error) {
+diff --git a/pkg/qtv/udp_enabled_test.go b/pkg/qtv/udp_enabled_test.go
+new file mode 100644
+index 0000000..0762564
+--- /dev/null
++++ b/pkg/qtv/udp_enabled_test.go
+@@ -0,0 +1,65 @@
++package qtv
++
++import (
++	"io"
++	"net"
++	"net/http"
++	"testing"
++	"time"
++)
++
++func TestUDPDisabledKeepsHTTP(t *testing.T) {
++	// Occupy UDP for the entire test. TCP must still serve on the same port.
++	guard, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer guard.Close()
++	addr := guard.LocalAddr().String()
++	q, err := NewQTV(t.Context(), nil, []string{
++		"qtv", "listen_address", addr, ";", "network", "4", ";",
++		"demo_dir", t.TempDir(), ";", "udp_enabled", "0",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !q.qvs.Get("udp_enabled").Bool {
++		t.Fatal("UDP should default to enabled")
++	}
++	done := make(chan struct{})
++	var serveErr error
++	go func() {
++		serveErr = q.ListenAndServe()
++		close(done)
++	}()
++	defer func() {
++		q.Stop()
++		select {
++		case <-done:
++		case <-time.After(4 * time.Second):
++			t.Error("QTV did not stop")
++		}
++	}()
++	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
++	deadline := time.After(4 * time.Second)
++	for {
++		resp, err := client.Get("http://" + addr + "/nowplaying/")
++		if err == nil {
++			defer resp.Body.Close()
++			if _, err := io.Copy(io.Discard, resp.Body); err != nil {
++				t.Fatal(err)
++			}
++			if resp.StatusCode != http.StatusOK {
++				t.Fatalf("unexpected status %s", resp.Status)
++			}
++			return
++		}
++		select {
++		case <-done:
++			t.Fatalf("QTV exited during startup: %v", serveErr)
++		case <-deadline:
++			t.Fatalf("HTTP unavailable with UDP disabled: %v", err)
++		case <-time.After(10 * time.Millisecond):
++		}
++	}
++}
+diff --git a/resources/qtv.cfg b/resources/qtv.cfg
+index d50234b..d232c4a 100644
+--- a/resources/qtv.cfg
++++ b/resources/qtv.cfg
+@@ -23,6 +23,11 @@
+ // Most of the time you don't have to touch it.
+ // listen_address ":28000"
+ 
++
++// Set to 0 before startup to disable UDP queries and master heartbeats.
++// TCP spectators, HTTP and reverse feeds remain available.
++// udp_enabled 1
++
+ // network allows to choose protocol family for all network communications.
+ // "" (empty) - both IPv4 and IPv6 (default), "4" - IPv4 only, "6" - IPv6 only.
+ // network ""

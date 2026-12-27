@@ -9,3 +9,7 @@ When the .env file is saved, run the following:
 ```
 docker-compose up -d
 ```
+
+## ARM64 source build
+
+For a separate Linux ARM64 Compose project tested on Apple Silicon, see the [ARM64 guide](arm64/README.md). It builds MVDSV, KTX, QTV and an optional QWFWD from pinned sources. It uses its own configuration and requires user-supplied game files.
